@@ -1,0 +1,116 @@
+version: '3.8'
+
+# 1. Custom Network
+# Explicitly defining a bridge network prevents IP conflicts 
+# and ensures DNS resolution between containers is rock-solid.
+networks:
+  ratewise_net:
+    driver: bridge
+
+services:
+  # 2. The Universal Data Warehouse
+  postgres:
+    image: postgres:15-alpine
+    container_name: ratewise-postgres
+    networks:
+      - ratewise_net
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ratewise
+      # Optimize Postgres for local memory so it doesn't throttle other containers
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./packages/db-schema/migrations:/docker-entrypoint-initdb.d
+    # Added shared memory limit (crucial for Postgres performance under load)
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ratewise"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 3. The High-Velocity Cache & Event Bus
+  redis:
+    image: redis:7-alpine
+    container_name: ratewise-redis
+    networks:
+      - ratewise_net
+    ports:
+      - "6379:6379"
+    # Adjusted save parameters. Since Redis holds ephemeral odds and cache, 
+    # aggressive saving to disk (60 1) causes unnecessary IO bottlenecks locally. 
+    # Use standard snapshotting.
+    command: redis-server --save 900 1 --loglevel warning --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 4. The Stateful Go Tracking Engine
+  tracking-engine:
+    build:
+      context: .
+      dockerfile: apps/tracking-engine/Dockerfile
+      # Pass target architecture if building on an M-series Mac or specific ARM VM
+      # target: development 
+    container_name: ratewise-go-engine
+    networks:
+      - ratewise_net
+    environment:
+      - DATABASE_URL=postgres://postgres:password@postgres:5432/ratewise?sslmode=disable
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8080
+      - GO_ENV=development
+      # Mock the Paystack Key for local testing without exposing the real one
+      - PAYSTACK_SECRET_KEY=sk_test_mockedkey_local_dev_only
+      - RUST_LOG=info # For debugging Rust tasks if needed
+      - CF_ACCOUNT_ID =20996c8734670f1e4831b0a5113e0997 
+      - CF_API_TOKEN=your_cloudflare_api_token
+      - CF_NAMESPACE_ID=0fa40c87e9274f649dc7ae0b22f545ca
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Prevent the Go engine from cannibalizing system resources during load tests
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+    restart: unless-stopped
+
+  # 5. The Stateless Rust Odds Poller
+  odds-poller:
+    build:
+      context: .
+      dockerfile: apps/odds-poller/Dockerfile
+    container_name: ratewise-rust-poller
+    networks:
+      - ratewise_net
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - RUST_LOG=info # Essential for debugging Tokio tasks
+    depends_on:
+      redis:
+        condition: service_healthy
+    # The Rust poller requires minimal resources. Cap it to prevent runaway Tokio threads.
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata: # Added volume for Redis persistence if needed

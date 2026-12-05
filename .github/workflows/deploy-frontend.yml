@@ -1,0 +1,42 @@
+name: Deploy Astro Frontend
+
+on:
+  push:
+    branches:
+      - main
+      - production
+    paths:
+      - 'apps/web-frontend/**' # Only trigger if frontend code changes
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write # Required for Cloudflare Pages integration
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Dependencies
+        working-directory: ./apps/web-frontend
+        # Use legacy-peer-deps to match your local installation rules
+        run: npm install astro@latest @astrojs/cloudflare@latest --legacy-peer-deps && npm install
+
+      - name: Build Astro Site
+        working-directory: ./apps/web-frontend
+        run: npm run build
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/pages-action@v1
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          projectName: 'ratewise-frontend'
+          directory: './apps/web-frontend/dist'
+          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
